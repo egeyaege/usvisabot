@@ -1,7 +1,7 @@
 import html
 import os
 import re
-import sys
+import time
 from datetime import date, datetime, timedelta, timezone
 import requests
 from bs4 import BeautifulSoup
@@ -16,12 +16,12 @@ CHANNEL = (
     .lstrip("@")
     .strip("/")
 )
-# Opsiyonel: GitHub Secrets'a CITY_FILTER ekleyip "istanbul" veya "ankara" yazabilirsin. Boşsa tüm şehirleri tarar.
 CITY_FILTER = os.environ.get("CITY_FILTER", "").strip()
 
-# Şu andan itibaren 30 Nisan 2027 dahil tüm tarihleri yakalar.
-# Nisan hariç olsun istersen date(2027, 3, 31) yap.
-MAX_DATE = date(2027, 4, 30)
+MAX_DATE = date(2027, 4, 30)  # 30 Nisan 2027 dahil
+POLL_INTERVAL = 25            # Kaç saniyede bir kanalı kontrol etsin
+RUN_DURATION = 270            # Her çalışmada kaç saniye aktif kalsın (4,5 dk)
+
 STATE_FILE = "state.txt"
 TR_TZ = timezone(timedelta(hours=3))
 HEADERS = {
@@ -54,7 +54,6 @@ def extract_target_dates(text: str, today: date) -> list[date]:
     for line in text.splitlines():
         line_low = tr_lower(line)
 
-        # Mesajda hem İstanbul hem Ankara geçiyorsa sadece seçili şehrin satırlarına bak
         if city_key and has_ist and has_ank:
             line_has_ist = "istanbul" in line_low
             line_has_ank = "ankara" in line_low
@@ -68,7 +67,6 @@ def extract_target_dates(text: str, today: date) -> list[date]:
             if active_section and active_section != "both" and active_section != city_key:
                 continue
 
-        # GG.AA.YYYY formatındaki tarihleri yakala
         for d, m, y in re.findall(r"\b(\d{1,2})\.(\d{1,2})\.(20\d{2})\b", line):
             try:
                 dt = date(int(y), int(m), int(d))
@@ -107,7 +105,7 @@ def save_state(min_id: int, notified: set[int]) -> None:
 
 def fetch_messages(channel: str) -> list[tuple[int, str, str]]:
     url = f"https://t.me/s/{channel}"
-    resp = requests.get(url, headers=HEADERS, timeout=20)
+    resp = requests.get(url, headers=HEADERS, timeout=15)
     resp.raise_for_status()
 
     soup = BeautifulSoup(resp.text, "html.parser")
@@ -137,58 +135,75 @@ def send_telegram(text: str) -> None:
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
-    resp = requests.post(url, json=payload, timeout=20)
+    resp = requests.post(url, json=payload, timeout=15)
     resp.raise_for_status()
 
 
 def main() -> None:
-    messages = fetch_messages(CHANNEL)
-    if not messages:
-        print(f"Hata: @{CHANNEL} kanalından mesaj okunamadı.")
-        sys.exit(1)
-
-    today = datetime.now(TR_TZ).date()
     min_id, notified = load_state()
-    latest_id = messages[-1][0]
+    end_time = time.monotonic() + RUN_DURATION
+    total_sent = 0
+    checks = 0
 
-    # İlk çalışmada kurulum teyidi atar
-    if min_id == 0:
-        send_telegram(
-            f"<b>Vize Takip Botu Aktif!</b>\n"
-            f"Kanal: @{html.escape(CHANNEL)}\n"
-            f"Aralık: <b>Şu andan → {MAX_DATE.strftime('%d.%m.%Y')}</b>\n"
-            f"Şehir: <b>{html.escape(CITY_FILTER or 'Tümü')}</b>"
-        )
-        save_state(latest_id, notified)
-        print(f"İlk kurulum tamamlandı. Başlangıç ID: {latest_id}")
-        return
+    while True:
+        checks += 1
+        try:
+            messages = fetch_messages(CHANNEL)
+        except Exception as exc:
+            print(f"[{checks}] Kanal okuma hatası (tekrar denenecek): {exc}")
+            messages = []
 
-    found_alerts = []
-    for msg_id, post_path, text in messages:
-        if msg_id <= min_id or msg_id in notified:
-            continue
-        target_dates = extract_target_dates(text, today)
-        if target_dates:
-            found_alerts.append((msg_id, post_path, text, target_dates))
+        if messages:
+            today = datetime.now(TR_TZ).date()
+            latest_id = messages[-1][0]
 
-    if not found_alerts:
-        print("Hedef aralıkta yeni slot yok.")
-        return
+            if min_id == 0:
+                send_telegram(
+                    f"<b>Vize Takip Botu Aktif (Anlık Mod)!</b>\n"
+                    f"Kanal: @{html.escape(CHANNEL)}\n"
+                    f"Aralık: <b>Şu andan → {MAX_DATE.strftime('%d.%m.%Y')}</b>\n"
+                    f"Şehir: <b>{html.escape(CITY_FILTER or 'Tümü')}</b>"
+                )
+                min_id = latest_id
+                save_state(min_id, notified)
+                print(f"İlk kurulum tamamlandı. Başlangıç ID: {latest_id}")
+                return
 
-    for msg_id, post_path, text, target_dates in found_alerts:
-        dates_str = ", ".join(d.strftime("%d.%m.%Y") for d in target_dates)
-        safe_text = html.escape(text[:1200])
-        alert = (
-            f"🚨 <b>ERKEN RANDEVU YAKALANDI!</b>\n"
-            f"📅 <b>Tarih:</b> {dates_str}\n\n"
-            f"{safe_text}\n\n"
-            f"<a href=\"https://t.me/{post_path}\">Mesaja git</a>"
-        )
-        send_telegram(alert)
-        notified.add(msg_id)
+            sent_this_round = 0
+            for msg_id, post_path, text in messages:
+                if msg_id <= min_id or msg_id in notified:
+                    continue
+                target_dates = extract_target_dates(text, today)
+                if not target_dates:
+                    continue
 
-    save_state(max(min_id, latest_id), notified)
-    print(f"{len(found_alerts)} adet erken slot bildirildi.")
+                dates_str = ", ".join(d.strftime("%d.%m.%Y") for d in target_dates)
+                safe_text = html.escape(text[:1200])
+                alert = (
+                    f"🚨 <b>ERKEN RANDEVU YAKALANDI!</b>\n"
+                    f"📅 <b>Tarih:</b> {dates_str}\n\n"
+                    f"{safe_text}\n\n"
+                    f"<a href=\"https://t.me/{post_path}\">Mesaja git</a>"
+                )
+                try:
+                    send_telegram(alert)
+                    notified.add(msg_id)
+                    sent_this_round += 1
+                    total_sent += 1
+                    print(f"[{checks}] Bildirim gönderildi! Mesaj ID: {msg_id} ({dates_str})")
+                except Exception as exc:
+                    print(f"[{checks}] Telegram gönderim hatası: {exc}")
+
+            if sent_this_round > 0:
+                min_id = max(min_id, latest_id)
+                save_state(min_id, notified)
+
+        remaining = end_time - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(POLL_INTERVAL, remaining))
+
+    print(f"Tur tamamlandı. Toplam kontrol: {checks}, gönderilen bildirim: {total_sent}")
 
 
 if __name__ == "__main__":
