@@ -32,7 +32,8 @@ HEADERS = {
 def tr_lower(text: str) -> str:
     return (
         text.replace("İ", "i")
-        .replace("I", "ı")
+        .replace("I", "i")
+        .replace("ı", "i")
         .lower()
         .replace("\u0307", "")
     )
