@@ -18,7 +18,7 @@ CHANNEL = (
 )
 CITY_FILTER = os.environ.get("CITY_FILTER", "").strip()
 
-MAX_DATE = date(2027, 4, 30)  # 30 Nisan 2027 dahil
+MAX_DATE = date(2027, 6, 30)  # 30 Nisan 2027 dahil
 POLL_INTERVAL = 25            # Kaç saniyede bir kanalı kontrol etsin
 RUN_DURATION = 270            # Her çalışmada kaç saniye aktif kalsın (4,5 dk)
 
