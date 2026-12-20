@@ -1,8 +1,10 @@
 import html
 import os
 import re
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests
 from bs4 import BeautifulSoup
 
@@ -18,14 +20,23 @@ CHANNEL = (
 )
 CITY_FILTER = os.environ.get("CITY_FILTER", "").strip()
 
-MAX_DATE = date(2027, 6, 30)  # 30 Nisan 2027 dahil
-POLL_INTERVAL = 25            # Kaç saniyede bir kanalı kontrol etsin
-RUN_DURATION = 270            # Her çalışmada kaç saniye aktif kalsın (4,5 dk)
+MAX_DATE = date(2027, 6, 30)  # 30 Haziran 2027 dahil
+POLL_INTERVAL = 20            # 20 saniyede bir kontrol
+PORT = int(os.environ.get("PORT", "10000"))
 
-STATE_FILE = "state.txt"
 TR_TZ = timezone(timedelta(hours=3))
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+    "Cache-Control": "no-cache",
+}
+
+STATUS = {
+    "started_at": datetime.now(TR_TZ).strftime("%d.%m.%Y %H:%M:%S"),
+    "last_check": "Henuz yok",
+    "checks": 0,
+    "alerts_sent": 0,
+    "last_msg_id": 0,
+    "last_error": "Yok",
 }
 
 
@@ -78,31 +89,6 @@ def extract_target_dates(text: str, today: date) -> list[date]:
     return sorted(matched)
 
 
-def load_state() -> tuple[int, set[int]]:
-    if not os.path.exists(STATE_FILE):
-        return 0, set()
-    min_id = 0
-    notified = set()
-    with open(STATE_FILE, "r", encoding="utf-8") as f:
-        for raw in f:
-            line = raw.strip()
-            if line.startswith("MIN_ID:"):
-                val = line.split(":", 1)[1]
-                if val.isdigit():
-                    min_id = int(val)
-            elif line.isdigit():
-                notified.add(int(line))
-    return min_id, notified
-
-
-def save_state(min_id: int, notified: set[int]) -> None:
-    recent = sorted(notified)[-300:]
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        f.write(f"MIN_ID:{min_id}\n")
-        for mid in recent:
-            f.write(f"{mid}\n")
-
-
 def fetch_messages(channel: str) -> list[tuple[int, str, str]]:
     url = f"https://t.me/s/{channel}"
     resp = requests.get(url, headers=HEADERS, timeout=15)
@@ -139,72 +125,96 @@ def send_telegram(text: str) -> None:
     resp.raise_for_status()
 
 
-def main() -> None:
-    min_id, notified = load_state()
-    end_time = time.monotonic() + RUN_DURATION
-    total_sent = 0
-    checks = 0
+def run_bot_loop() -> None:
+    min_id = 0
+    notified: set[int] = set()
 
     while True:
-        checks += 1
         try:
             messages = fetch_messages(CHANNEL)
+            STATUS["checks"] += 1
+            STATUS["last_check"] = datetime.now(TR_TZ).strftime("%d.%m.%Y %H:%M:%S")
+            STATUS["last_error"] = "Yok"
+
+            if messages:
+                today = datetime.now(TR_TZ).date()
+                latest_id = messages[-1][0]
+                STATUS["last_msg_id"] = latest_id
+
+                if min_id == 0:
+                    min_id = latest_id
+                    send_telegram(
+                        f"<b>Vize Botu 7/24 Aktif (Render)!</b>\n"
+                        f"Kanal: @{html.escape(CHANNEL)}\n"
+                        f"Aralık: <b>Şu andan → {MAX_DATE.strftime('%d.%m.%Y')}</b>\n"
+                        f"Şehir: <b>{html.escape(CITY_FILTER or 'Tümü')}</b>\n"
+                        f"Tarama: <b>Her {POLL_INTERVAL} saniyede bir</b>"
+                    )
+                    print(f"Bot baslatildi. Baslangic ID: {min_id}", flush=True)
+                else:
+                    for msg_id, post_path, text in messages:
+                        if msg_id <= min_id or msg_id in notified:
+                            continue
+                        target_dates = extract_target_dates(text, today)
+                        if not target_dates:
+                            continue
+
+                        dates_str = ", ".join(d.strftime("%d.%m.%Y") for d in target_dates)
+                        safe_text = html.escape(text[:1200])
+                        alert = (
+                            f"🚨 <b>ERKEN RANDEVU YAKALANDI!</b>\n"
+                            f"📅 <b>Tarih:</b> {dates_str}\n\n"
+                            f"{safe_text}\n\n"
+                            f"<a href=\"https://t.me/{post_path}\">Mesaja git</a>"
+                        )
+                        send_telegram(alert)
+                        notified.add(msg_id)
+                        STATUS["alerts_sent"] += 1
+                        print(f"Bildirim gonderildi! ID: {msg_id} ({dates_str})", flush=True)
+
+                    if latest_id > min_id:
+                        min_id = latest_id
+                    if len(notified) > 500:
+                        notified = set(sorted(notified)[-300:])
+
         except Exception as exc:
-            print(f"[{checks}] Kanal okuma hatası (tekrar denenecek): {exc}")
-            messages = []
+            STATUS["last_error"] = str(exc)
+            print(f"Hata (tekrar denenecek): {exc}", flush=True)
 
-        if messages:
-            today = datetime.now(TR_TZ).date()
-            latest_id = messages[-1][0]
+        time.sleep(POLL_INTERVAL)
 
-            if min_id == 0:
-                send_telegram(
-                    f"<b>Vize Takip Botu Aktif (Anlık Mod)!</b>\n"
-                    f"Kanal: @{html.escape(CHANNEL)}\n"
-                    f"Aralık: <b>Şu andan → {MAX_DATE.strftime('%d.%m.%Y')}</b>\n"
-                    f"Şehir: <b>{html.escape(CITY_FILTER or 'Tümü')}</b>"
-                )
-                min_id = latest_id
-                save_state(min_id, notified)
-                print(f"İlk kurulum tamamlandı. Başlangıç ID: {latest_id}")
-                return
 
-            sent_this_round = 0
-            for msg_id, post_path, text in messages:
-                if msg_id <= min_id or msg_id in notified:
-                    continue
-                target_dates = extract_target_dates(text, today)
-                if not target_dates:
-                    continue
+class StatusHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        body = (
+            f"Vize Takip Botu: AKTIF\n"
+            f"Kanal: @{CHANNEL}\n"
+            f"Sehir: {CITY_FILTER or 'Tumu'}\n"
+            f"Hedef: <= {MAX_DATE.strftime('%d.%m.%Y')}\n"
+            f"Baslangic: {STATUS['started_at']}\n"
+            f"Son Kontrol: {STATUS['last_check']}\n"
+            f"Toplam Kontrol: {STATUS['checks']}\n"
+            f"Gonderilen Alarm: {STATUS['alerts_sent']}\n"
+            f"Son Mesaj ID: {STATUS['last_msg_id']}\n"
+            f"Son Hata: {STATUS['last_error']}\n"
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
-                dates_str = ", ".join(d.strftime("%d.%m.%Y") for d in target_dates)
-                safe_text = html.escape(text[:1200])
-                alert = (
-                    f"🚨 <b>ERKEN RANDEVU YAKALANDI!</b>\n"
-                    f"📅 <b>Tarih:</b> {dates_str}\n\n"
-                    f"{safe_text}\n\n"
-                    f"<a href=\"https://t.me/{post_path}\">Mesaja git</a>"
-                )
-                try:
-                    send_telegram(alert)
-                    notified.add(msg_id)
-                    sent_this_round += 1
-                    total_sent += 1
-                    print(f"[{checks}] Bildirim gönderildi! Mesaj ID: {msg_id} ({dates_str})")
-                except Exception as exc:
-                    print(f"[{checks}] Telegram gönderim hatası: {exc}")
+    def do_HEAD(self) -> None:
+        self.send_response(200)
+        self.end_headers()
 
-            if sent_this_round > 0:
-                min_id = max(min_id, latest_id)
-                save_state(min_id, notified)
-
-        remaining = end_time - time.monotonic()
-        if remaining <= 0:
-            break
-        time.sleep(min(POLL_INTERVAL, remaining))
-
-    print(f"Tur tamamlandı. Toplam kontrol: {checks}, gönderilen bildirim: {total_sent}")
+    def log_message(self, format: str, *args) -> None:
+        return
 
 
 if __name__ == "__main__":
-    main()
+    worker = threading.Thread(target=run_bot_loop, daemon=True)
+    worker.start()
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), StatusHandler)
+    print(f"HTTP durum sunucusu port {PORT} uzerinde acildi.", flush=True)
+    server.serve_forever()
