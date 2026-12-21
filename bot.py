@@ -20,7 +20,7 @@ CHANNEL = (
 )
 CITY_FILTER = os.environ.get("CITY_FILTER", "").strip()
 
-MAX_DATE = date(2027, 6, 30)  # 30 Haziran 2027 dahil
+MAX_DATE = date(2027, 3, 30)  # 30 Haziran 2027 dahil
 POLL_INTERVAL = 20            # 20 saniyede bir kontrol
 PORT = int(os.environ.get("PORT", "10000"))
 
